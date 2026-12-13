@@ -401,6 +401,47 @@ recovery learning), (c) curriculum 3x3 -> 9x9 with 100x fresh generated data
 GRPO *benchmark* in principle: infinite verifiable tasks, dense shaped reward,
 no reward model needed. Scripts: sources/rl_maze2.py (full-path SFT+GRPO),
 sources/rl_maze4.py (next-move).
+
+## 13. Maze navigation SOLVED (2026-12-13, addendum to section 12)
+
+Outcome after 5 more iterations: Needle3 reliably navigates held-out perfect
+mazes end-to-end. Final recipe (rl_maze10.py): perfect mazes (recursive
+backtracker, 4x4 cells train), wall-following (right-hand rule) policy,
+egocentric sensor observation only (Right/Ahead/Left/Behind cell chars, G/S
+normalized to .), relative actions (tool path = right/forward/left/back;
+environment converts via heading state), SFT on fresh RH traces + uniform
+synthetic coverage of all 15 sensor patterns (lr 5e-4, 40 epochs), then GRPO
+(validation loop, reward = RH-correct) which saturated immediately.
+
+Results (held-out seeds): SFT stage step-acc 32/32, greedy rollout reached
+16/16 (avg 31 steps) on 4x4-cell mazes; after GRPO identical 16/16; on
+never-trained 6x6-cell mazes rollout reached 16/16 (avg 76 steps).
+GRPO sampled-correct was 98-100% from iter 1 (KL ~0): at the solution GRPO
+had nothing left to optimize; its earlier weak-policy runs did lift rollout
+2/16 -> 5/16 (maze8). Pure cold-start GRPO still fails (section 12).
+
+What made it learn (each was a measured blocker):
+- Tokenization: compact ASCII grids merge cells (.. ....) into chunk tokens;
+  space-separated or sensor-line cells are 1 token each.
+- Global-search formulations (full path, distance-gradient next move) need
+  internal BFS in one forward pass: flat (0/16) at this scale/data.
+- Local rule (wall following) + closed loop: self-correcting, transfers
+  across maze sizes because the observation is size-invariant.
+- Absolute U/D/L/R actions failed via a heading-copy shortcut (model copies
+  the facing letter into the path slot; deterministic 100% failures on
+  specific heading x pattern combos). Relative-word actions remove it.
+- Coverage: trajectory data rarely visits dead-end (only-behind-free) and
+  goal-adjacent (G flag) states, which failed 100%; uniform synthetic
+  patterns fixed the tail. lr 5e-4 (vs 2e-4) also mattered with the huge
+  pretrained head scale (head std ~25).
+
+Limits: perfect (tree) mazes only — right-hand rule can loop forever around
+wall islands in loopy random-wall mazes; observation is environment-provided
+egocentric sensors (standard for RL agents, but the model does the policy,
+not the sensing); GRPO's role at the solution was nil (SFT reached ceiling),
+earlier GRPO evidence: tool task 3/16 -> 9/16 (sec 11), maze8 rollout 2 -> 5.
+Scripts: sources/rl_maze10.py (solved recipe), sources/rl_maze8.py (absolute
+actions, 5/16), sources/rl_maze9.py (combo coverage, absolute).
 (current smooth-fitness version; earlier variants in /tmp/bottest git-less history).
 
 ### Setup
