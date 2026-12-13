@@ -1,0 +1,300 @@
+# Needle 3 (Cactus Compute) — local fine-tuning, training speed, and a PyTorch port
+
+Measured locally on one RTX 3090 (24 GB), 2026-12-13. Everything below was run,
+not estimated; estimates are labelled as such. Artefacts from this session live in
+/tmp/bottest/ (scripts/data), /tmp/needle3-cuda (patched clone),
+/tmp/gpts3venv (CPU torch + JAX), /tmp/cudavenv (CUDA torch venv).
+
+Questions driving the work:
+
+1. Is Needle 3 good, and what is it actually for?
+2. Can it be fine-tuned locally?
+3. Why does local training run at only ~16K tok/s for a 121M model in 24 GB VRAM?
+4. Has anyone made a faster implementation? Can the PyTorch port be trained on?
+
+---
+
+## 1. TL;DR
+
+| Question | Answer |
+|---|---|
+| What is Needle 3? | 121M-param structured-output model (tool calls / extraction / embeddings). Not a chat/dialogue LLM — outputs JSON tool calls only. Apache-2.0. |
+| Good at? | On-device player-intent to action parsing (game commands, device control). Vendor bench: Mobile Actions 86.0% exact-match; BFCL v4 only 50.2% (LFM2.5-350M: 59.1%) — task-selective marketing. |
+| Fine-tune locally? | Yes: official LoRA path, cactus finetune + cactus build. Proven end-to-end (smoke test §4). Platform (hosted, paid) additionally trains confidence head + 2-bit export. |
+| Official trainer speed (3090) | 16.1K tok/s steady = 63 ex/s at bs64 x seq256 (1.016 s/step), identical loaded vs idle machine. bs128 same ex/s; bs256 OOMs. |
+| Why so slow? | Not GEMMs (TF32 rerun: 1.038 vs 1.016 s/step, no change). Manual materialized attention + no rematerialization, fake-quant STE over weights+activations every step, unrolled 20-layer graph (200 s compile), fp32 throughout, many small-op families at only 16K tokens/step. ~12 TFLOPS effective vs 20.6 TFLOPS achievable fp32 / 51.6 TFLOPS TF32 (8192-cubed GEMM microbench). |
+| Faster implementation exists? | No faster trainer found anywhere (parallel-cli + GitHub API search, 2026-12-13). Best raw material: ahmadsalahudin/needle3-cuda PyTorch inference port — differentiable, SDPA, full-sequence forward. |
+| Training on needle3-cuda? | Works. Naive eager: 10.7K tok/s (slower than JAX, OOM at bs16). With torch.compile: 27K at bs8, 31K at bs32 (8.9 GB), 32K at bs64 (17.3 GB), approx 2x official. Loss decreases. |
+| Missing piece | Export: needle3-cuda has no .cact writer. Path: split trained fused QKV, write safetensors with JAX checkpoint keys, official cactus build. Unbuilt/untested. |
+
+Token/s everywhere = padded tokens (batch x padded seq len), steady-state
+excluding compile/first-step costs, unless stated.
+
+---
+
+## 2. Model facts (verified from HF card/config + local inspection)
+
+- Repo Cactus-Compute/needle3; safetensors checkpoint 242 MB BF16, .cact 35.3 MB.
+  121M params max, laddered 2-20 layers (29-121M) from one checkpoint.
+- Config: vocab 8,192 (tied embeddings), hidden 768, 20 layers, 12 Q / 2 KV heads,
+  head_dim qk48/v64, sliding window 1024, global attention layers [4,9,14,19]
+  (4 of 20), kv_window 256, 8-bit KV cache, engram n-gram memory sites
+  (engram_heads 128, table dim 16), Hadamard MLP, MHC (mhc_lanes 4),
+  quant scheme cactus-quants: embedding 4-bit, MHC 4-bit, default weights
+  2-bit (group 128), KV/activations 8-bit.
+- 70.8M of 121M params are the engram n-gram table; transformer core ~50M
+  (ReviewRamble teardown, ran shipped binary independently).
+- Trained on 360B tokens of proprietary structured data. Context 8,192.
+  Whether pretraining was true QAT is unverified; local fine-tune numerics are
+  quantization-aware for the 4-bit export (log line: numerics CQ W4 STE + A8).
+- KV footprint: bounded single-digit MB/session (windowed, 8-bit KV) vs e.g.
+  BotPsy/Qwen3.5-0.8B ~96 MiB at 8K ctx fp16 (12 KiB/token: 6 full-attn layers x
+  2 KV heads x 256 dim).
+- Published speed claims: 400-4,000 tok/s on Pi 5; locally measured 0.0-0.5 s/query
+  on CPU with the small-memory binary. Set CACTUS_TELEMETRY=0 (telemetry on by default).
+
+### Sibling models (not LLMs)
+
+- Mirage: vision/VLM (based on Gemma-4-E2B hybrid GGUF), object detection etc.
+- Whistle: speech-to-text.
+
+---
+
+## 3. Own black-box test battery (/tmp/bottest/needle_test2.py, needle_battery.py)
+
+API: pip install cactus-compute; @cactus.tool-decorated functions;
+cactus.Cactus(tools=[...]) as agent, agent.run(q)["results"].
+Fresh agent per query required — reusing one agent across unrelated queries
+returned stale/mixed results (observed; check session semantics in-engine).
+
+12-case battery, ~0.1 s/query, fresh agent each:
+
+- PASS (7 clean): explicit single call; "a couple of potions" gives quantity 2;
+  negation ("Do NOT give... set rain" gives only weather); unseen tool
+  teleport_player(x=120,y=45) exact; triple call all correct; no-tool
+  question gives empty list; pronoun/no antecedent gives empty list.
+- PASS-ish abstention: "Set the weather." (missing arg) gives runtime error object
+  {"error":"ungrounded weather"} (confidence/grounding head refusing — desirable).
+- FAIL (4): distractor entity ("goblin holds iron sword, give wooden shield"
+  gives give_item(item='goblin')); enum violation ("hail" passed through despite
+  sunny/rain/snow description — grammar-constrained decoding guarantees parseable
+  syntax, not semantic validity; validate enums/ranges engine-side); conditional
+  ("give sword, only if sunny spawn goblins" gives empty list); declarative
+  force-fit ("My name is Kael, I have 30 gold" gives give_item('Kael',30));
+  chat gives empty list by design (no dialogue).
+
+Verdict: good as an on-device player-intent/action parser shipped in the client;
+not an NPC dialogue LLM. Recommended pairing: Needle 3 decides the action, a real
+LLM (BotPsy/Qwen fine-tune) produces the words. Split large tool catalogs; disable
+telemetry; validate arguments engine-side.
+
+### BotPsy-0.8B comparison (tested same session, test1.py to test5.py)
+
+qvac/BotPsy-0.8B = fine-tune of Qwen3.5-0.8B (same arch/KV), tool-calling
+specialized, Apache-2.0. Strong zero-shot action dispatcher (perfect dual tool
+calls, JSON-only mode, enum schemas), but weak creative prose/persona (8-token
+quest text, role slips). Test rig was BF16 CPU reference kernels (~2-4 tok/s
+generation), not representative of speed. Schema design matters:
+spawn_enemy(enemy,count) dithered on wolves; explicit enum incl. wolf worked.
+
+---
+
+## 4. Local fine-tuning — proven end-to-end
+
+Commands:
+
+    pip install "cactus-compute[train,gpu]"    # CPU: [train]; Apple: [train,metal]
+    cactus finetune data.jsonl --epochs N --batch-size B --lora-rank 16 --lora-alpha 32
+                               --max-len 1024 --val-split 0.15 --out adapter.safetensors
+    cactus build --lora adapter.safetensors --layers 2..20 --out tuned.cact
+    # inference: cactus.Cactus(tools=[...], weights="tuned.cact")
+
+Mechanics: LoRA rank 16/alpha 32 on the five attention projections of every
+layer, base frozen, merged at export via cactus build (any depth 2-20 from one
+adapter; --platform also fetches engine+header for target). Training is plain
+JAX, float32 on every backend. Padding rounds up to the longest rendered example
+(so terse tool schemas are a ~4x throughput lever via shorter seq len).
+
+Data JSONL per example: fields query, tools, answers (list of {name, arguments}),
+reasoning ("'span' -> arg"), optional system. Rules: args only copied from query
+spans; omit unsupported optionals; about 1 in 8 off-topic examples with
+"answers":[] (else it calls tools on everything); include ambiguous similar-tool
+examples; rendered example truncated at --max-len (default 1024). Optional
+synthetic data: cactus generate-data / finetune --generate N via OpenRouter
+(data leaves the machine; needs API key).
+
+| | Local (cactus finetune) | Platform (hosted, billing) |
+|---|---|---|
+| Trains | LoRA (attn projections), base frozen | Full model, every depth 2-20 |
+| Data | yours only | reinforced w/ original dataset (anti-forgetting) |
+| Confidence head | untouched, dropped at build; confidence is None | trained + calibrated |
+| Export precision | 4-bit (W4A8) | 2-bit (CQ2, same as stock) |
+| Feedback | validation loss only | accuracy per depth |
+
+Smoke test actually run (/tmp/bottest/make_data.py producing needle_train.jsonl,
+28 templated game examples incl. no-calls): CPU JAX, 2 epochs bs8, 103.3 s incl.
+downloads+compile, loss 1.47 to ~1.53 (barely moved, tiny run), held-out accuracy
+4/4 exact on W4 weights. cactus build produced a 63.44 MB W4A8 .cact (vs stock
+35.3 MB CQ2). Tuned inference: statement force-fit fixed; untrained failure modes
+(distractor entity, enum passthrough) persisted. Lesson: LoRA only fixes patterns
+present in the data — include adversarial examples (distractors, invalid enums,
+declaratives). Local tuning teaches JSON calls only — no dialogue ability; vocab
+and architecture fixed; full fine-tune locally only via raw JAX manual work
+(unsupported).
+
+---
+
+## 5. Official JAX trainer speed — measured (/tmp/bottest/bench1.py, bench2.py)
+
+Setup: cactus-compute[train,gpu] (JAX 0.12.1, CUDA backend), synthetic dataset
+(gen_big.py: 4 tools, concise descriptions, ~8% no-call) rendered at seq len 256.
+Steady-state = core steps excluding compile. Machine idle (load ~1.9) for the
+clean rerun; an earlier run under load-average 80-100 gave identical steady
+throughput (steps are GPU-bound; contention only inflated compile).
+
+| Config | Steady s/step | ex/s | tok/s (padded) | Notes |
+|---|---|---|---|---|
+| bs64, n=4096, 1 ep (loaded) | 1.020 | 63 | 16,384 | first step at 296 s |
+| bs64, n=4096, 2 ep (idle) | 1.016 | 63.0 | 16,123 | first step at 201 s (compile, excluded) |
+| bs128, n=4096 | 1.977 | 65 | 16,384-equiv | flat vs bs64 |
+| bs256 | — | — | — | OOM: tried to allocate 22.84 GiB in jit_train_step |
+
+Extrapolation (steady only): 4,096 ex x 1 epoch ≈ 65 s; 10K ex x 3 epochs ≈ 8 min.
+GPU 100%, ~345 W during steps. JAX preallocates most VRAM by default — an
+~22 GB nvidia-smi footprint at bs64 is mostly reservation, not need, but the
+bs256 OOM is real activation memory (see §6).
+
+Operational notes: every new (batch, seq-len) shape recompiles from scratch
+(~200-300 s; JAX_COMPILATION_CACHE_DIR did not avoid cross-process recompiles).
+Keep shapes fixed; train multiple epochs per invocation; shrink seq len via
+terse schemas.
+
+---
+
+## 6. Diagnosis: why only 16K tok/s? (/tmp/bottest/matmul_bench.py + source inspection)
+
+Effective compute: 6 x 121M x 16,384 tok ≈ 11.9 TFLOP/step / 1.016 s ≈ 11.7 TFLOPS.
+Reference ceilings on this 3090 (8192-cubed GEMM, median of 10 via JAX):
+fp32 highest 20.6 TFLOPS, TF32 high 51.6 TFLOPS.
+
+| # | Suspect | Verdict |
+|---|---|---|
+| 1 | No TF32 (code sets no matmul_precision; JAX default = true fp32) | Real but irrelevant: rerun with JAX_DEFAULT_MATMUL_PRECISION=high gives 1.038 s/step (vs 1.016). GEMMs are not the bottleneck. |
+| 2 | Manual materialized attention (q@kT, softmax, @v; no fused SDPA; architecture.py lines 231-238) | Primary. Attn matrix at bs64 = 201 MB fp32/layer retained for backward x20 layers; explains bs256 OOM. |
+| 3 | No rematerialization; unrolled 20-layer graph (Metal-port design) | Primary. Huge retained activations; 200 s compile is the tell. |
+| 4 | Fake-quant STE every step (quantize.py: groupwise amax/scale/round/clamp/dequant over all weights and Q/K/V activations, group 128) | Primary. Multiple full passes over weights+activations per forward, purely to simulate export numerics. |
+| 5 | Many small ops at 16K tok/step: RMSNorms, Hadamard einsums, MHC lane mixing, engram gathers/scatters over 70M table, rotary, gates | Contributing: elementwise/launch-bound at tiny token counts; batch-invariant ex/s (64 to 128 flat) confirms non-GEMM bound. |
+| 6 | fp32 logits (16,384 x 8,192) + fp32 everywhere | Contributing. |
+
+Conclusion: the trainer is correctness/portability-first (identical numerics on
+CPU/CUDA/Metal, matching the shipped binary quantization exactly), designed for
+laptop LoRA-tuning, never throughput-optimized. Cactus guide quotes M5 Max
+0.71 s/step vs CPU 2.90 s same shape — same order of magnitude; this is how it
+performs everywhere. A conventional bf16 + flash-attention trainer would
+plausibly run this model at 150-300K tok/s (estimate, unbuilt).
+
+---
+
+## 7. Search for a faster implementation (2026-12-13)
+
+Method: parallel-cli advanced+basic searches ("Needle 3 fine-tuning slow",
+"PyTorch port", "github fork faster training") + GitHub API repo search
+(needle3 / cactus+needle). No faster trainer exists. What exists:
+
+| Repo | What it is | Training? |
+|---|---|---|
+| ahmadsalahudin/needle3-cuda (Apache-2.0, Sep 2026) | Full PyTorch/CUDA inference runtime: tokenizer, 20-layer model (SDPA), grammar decode, repair/gating, embed. CUDA-graph fast decode with NVRTC fused kernels (RTX 2060 laptop: 3.1 ms/step-driven at 128 convs; eager torch was 318 ms/token). Reads stock .cact. Token-exact fixtures vs reference. | Not provided — but model is differentiable (§8) |
+| HiQS-Labs/Needle-fork | Only fork exercising training/export pipeline; uses stock JAX on M1 Max CPU. MLX port exists only as a planned issue; no spike branch found. | Stock |
+| Geekgineer/needle-rs, awdemos/needle-rs, ddrscott/needle-rs, Lixquid/go-needle3, shasankp000/needle3-java, awdemos/needle3-asm, etc. | Rust/WASM (600 KB), Go, Java, AArch64 asm inference engines, token-exact/bit-identical claims | Inference only |
+
+Why nothing faster: model launched 2026-09-17; community energy is "run this tiny
+thing everywhere," not training optimization.
+
+---
+
+## 8. Training on needle3-cuda — attempted, works (/tmp/bottest/train_cuda_smoke.py, train_cuda_opt.py)
+
+Clone: /tmp/needle3-cuda (depth-1). Two environment facts: the existing venv
+torch is CPU-only (2.15.0+cpu), so created /tmp/cudavenv (uv, python 3.13,
+torch 2.11.0+cu128 + numpy). GPU: RTX 3090.
+
+Required patch (the only code change): the model's full-sequence forward(), step(),
+and heads helpers are decorated @torch.inference_mode() (4 sites in model.py).
+Removing those decorator lines is sufficient for autograd to flow — weights are
+plain leaf tensors stored in dicts (self.layers[i]["w_qkv"] etc.), and forward()
+is a no-cache full-sequence forward over right-padded batches matching the JAX
+reference (causal mask, sliding-window banding, want_logits="all").
+
+Smoke protocol: NeedleModel(quant=False, kv_quant=False, q_quant=False,
+mlp_quant=False, dtype=bfloat16); trainable = all layers w_qkv/w_gate/out_proj
+plus tied head (full-rank direct weights, not LoRA — simpler in this dict-based
+model, and stronger); AdamW lr 1e-4; CE loss on answer tokens only (prompt
+masked to -100); prompts rendered with the repo own prompt.render() +
+CactTokenizer; answer wire format is think-block, then tool_call JSON array,
+then im_end (from generate.py). TF32 enabled in opt runs (allow_tf32=True,
+which the engine deliberately disables for parity).
+
+### Results (steady-state tok/s, padded, seq approx 256, compile excluded)
+
+| Config | tok/s | s/step | Peak mem | Notes |
+|---|---|---|---|---|
+| Eager bs4 | 9.8K | 0.312 | — | loss 0.785 to 0.762 over 10 steps |
+| Eager bs8 | 10.7K | 0.579 | — | slower than JAX; bs16 OOM (17.7 GB in forward) |
+| torch.compile bs8 | 27.0K | 0.075 | 2.6 GB | first step 123 s |
+| torch.compile bs32 | 31.1K | 0.264 | 8.9 GB | first step 160 s |
+| torch.compile bs64 | 32.2K | 0.511 | 17.3 GB | ~2x JAX; saturates bs32 to 64 |
+
+Loss decreased steadily in every run (repeated-batch smoke, not a real training
+validation — no held-out accuracy measured through the official engine yet).
+
+### Why the ceiling is ~32K, not more
+
+- fp32 islands: 18 hard .float() casts in model.py (norms xf = x.float(),
+  Hadamard rotation, RoPE, attention output/gate, logits). Naively casting all
+  weights to bf16 breaks immediately (mat1 float vs BFloat16 mismatch at the
+  phi einsum). A proper bf16 rewrite of those helpers is real numerics-sensitive
+  surgery — untested, could plausibly reach well beyond 32K (estimate).
+- No gradient checkpointing in the port (bs64 already 17.3 GB); throughput
+  saturates at bs32 anyway, so checkpointing buys memory, not speed.
+- torch.compile costs ~2 min per batch shape (same fixed-shape tax as JAX).
+
+### Missing piece: export
+
+needle3-cuda is read-only for .cact (read_cact/unpack_named only; no writer).
+To ship a model trained this way:
+
+1. Split trained fused w_qkv back into q/k/v_proj (keep gate/out/head as-is).
+2. Write a safetensors checkpoint using the JAX checkpoint exact tensor names
+   (mapping from unpack_named W names needs verifying against cactus build.py).
+3. cactus build on that checkpoint produces .cact (official tool handles CQ2
+   quantization; note training was unquantized, so STE-mismatch accuracy loss
+   vs the official W4 path must be validated after export).
+
+Also unbuilt: LoRA wiring (optional — full-weight training of projections
+worked), checkpointing, a proper multi-epoch training run with held-out eval.
+
+---
+
+## 9. Practical guidance
+
+- Use Needle 3 as an on-device intent-to-action parser; pair with a dialogue LLM
+  for words. Validate enums/ranges engine-side; fresh agent per query; telemetry off.
+- Fine-tune locally with official cactus finetune when correctness/export fidelity
+  matter (confidence head dropped; 4-bit export). Budget ~65 s/epoch per 4K
+  examples at seq256; keep batch/seq shapes fixed (compile tax); terse schemas.
+- Data quality over quantity: ~1/8 no-call examples + adversarial distractors /
+  invalid-enum / declarative cases, or those failure modes survive tuning (§3, §4).
+- 2x faster path: needle3-cuda + torch.compile (patch = strip 4 inference_mode
+  decorators) once the safetensors export step is built+validated.
+- Expect every "fast" claim about this model to be inference-only until proven otherwise.
+
+## 10. Sources and artefacts
+
+- HF: Cactus-Compute/needle3, qvac/BotPsy-0.8B (+GGUFs)
+- Docs: cactuscompute.com/blog/finetuning-needle (local vs platform table),
+  needle3 eval page; ReviewRamble Needle 3 review (70.8M engram teardown, benchmarks)
+- Code: cactus-compute/cactus (JAX trainer: model/finetune.py, model/quantize.py,
+  model/architecture.py); ahmadsalahudin/needle3-cuda; HiQS-Labs/Needle-fork
+- Local: /tmp/bottest/ (needle_test2/needle_battery, bench1/bench2, matmul_bench,
+  train_cuda_smoke/opt, gen_big datasets), /tmp/needle3-cuda (patched clone),
+  /tmp/cudavenv, /tmp/gpts3venv, search JSON in /tmp/par4/
