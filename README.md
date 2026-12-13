@@ -532,3 +532,77 @@ trained weights saved to /tmp/bottest/rl_trained.pt (ephemeral) but **export to
 .cact still unbuilt** (§8), so RL'd weights cannot ship yet. SFT on gold answers
 for the same prompts would likely learn faster — GRPO here is the honest-RL
 demonstration (reward-only signal, no gold completions in the loss).
+
+## 15. Reward-only navigation: does it emerge without a gold policy?
+
+Question (from reviewer pushback on section 14): the huge-maze result
+distilled one specific DFS policy. In a real game, situations are
+unpredictable and a fixed hand-designed policy cannot be expected to cover
+them. So: can navigation behavior emerge from environment reward alone,
+in procedurally randomized mazes, with no gold actions anywhere?
+
+Setup (sources/rl_game1.py): random-wall grids, randomized mechanics per
+episode (key+locked door, portal pair, hazards that reset to start,
+visited-cell marks o, goal-bearing signs), egocentric relative actions
+(right/forward/left/back). No DFS parent trail. Reward is computed only
+from environment outcomes: BFS-potential progress (+/-0.3 per step of
+true distance-to-goal change; BFS distance is environment state, used for
+shaping), key pickup +0.6, portal +0.15, hazard fall -1.0, wall bump
+-0.05, goal +2.0. Stage A grounds output format only: SFT where the
+completion word is a uniformly random action regardless of correctness
+(loss 0.61 to 0.085). No correct-move label is ever used in any variant.
+
+Variants tried (all TRL-style group advantages, KL to stage-A reference):
+
+1. One-step counterfactual GRPO (rl_game1.py): 48-72 visited states per
+   iter, G=16 counterfactual actions per state cloned through the env,
+   group-normalized advantages. LR swept 1e-4 / 3e-4 / 5e-4, beta
+   0.01 / 0.002, about 21 cumulative iterations. Mean sampled reward
+   drifted -0.06 to about -0.02 (noisy). At LR 5e-4 KL reached ~2 nats
+   while reward fell back to random level (thrashing). Held-out greedy
+   eval 0/48 at every checkpoint (plain/key/portal/hazard 21x21, mixed
+   25x25, plain13; random-policy baseline also ~0-1 per suite).
+2. Trajectory GRPO (sources/rl_game2.py): episode return = sum of shaped
+   rewards over the sampled rollout (cap 220 steps), per-episode
+   group-normalized advantage applied to every step of that episode;
+   sizes 9-15, 15 iterations at LR 3e-4. Training return mean improved
+   noisily (-5.8 to roughly -1..-3). Greedy eval still 0/48. Diagnostic
+   rollouts on the final checkpoint (sources/diag_game2.py): success
+   0/16 greedy AND sampled on plain11, plain13, plain21, key13, portal13,
+   hazard13. Only blip: sampled key13 grabbed 3 keys in total, 0 goals.
+3. Tiny-maze curriculum (sources/rl_game3.py): 5x5-9x9 plain-heavy for
+   the first 40 iterations (key/portal prob 0.15, hazards rare), cap 140
+   steps, 18 iterations. Training rollouts reached goals sporadically on
+   tiny mazes (luck-level rates, no upward trend). Diagnostic on final
+   checkpoint: plain5 greedy 0/16, sampled 2/16; plain7 0/16 both modes.
+   A random walk on 5x5 does better than this policy.
+
+Stability findings along the way: (a) with MU=2 the second epoch explodes
+(the min(ratio*A, clip*A) branch passes unclipped gradient for negative
+advantages when the ratio jumps; here one Adam step moves bf16 logits by
+~1 nat because candidate logits are large-magnitude). MU=1 with old
+logprobs taken from the same forward pass (ratio exactly 1) plus a
+NaN-guard weight restore is stable. (b) The k3 KL estimator needs its
+log-ratio clamped to +/-3 or its gradient explodes on tokens improbable
+under the current policy but probable under the reference. (c) The
+compiled training-mode forward produced NaN logits after the first
+optimizer step when interleaved with weight-swap (copy_) calls and
+no-grad compiled calls; using the eager forward for GRPO microsteps
+eliminated it. Rollout/eval forwards stayed compiled without issue.
+
+Conclusion: at this scale and budget (about 25 reward-only iterations,
+at most ~50k sampled transitions, 121M model), navigation does NOT emerge
+from reward alone in this MDP - not greedy, not sampled, not at 5x5, not
+with a tiny-maze curriculum. Training-return wiggles did not correspond
+to held-out competence. Contrast section 14: dense gold-action
+supervision reached oracle-exact behavior on 1000x1000 mazes. Format
+capacity was never the bottleneck (stage A grounded it immediately);
+the bottleneck is credit-assignment density over 100+ step episodes from
+scalar returns. Plausible next levers, still with no gold actions:
+self-distillation on the model's own successful trajectories
+(reward-weighted regression / rejection fine-tuning), orders of
+magnitude more rollouts, or per-step counterfactuals at much larger
+state batch on tiny mazes only. This is a negative result at this
+budget, not a proof that reward-only emergence is impossible. Scripts:
+sources/rl_game1.py, sources/rl_game2.py, sources/rl_game3.py,
+sources/diag_game2.py.
