@@ -442,6 +442,55 @@ not the sensing); GRPO's role at the solution was nil (SFT reached ceiling),
 earlier GRPO evidence: tool task 3/16 -> 9/16 (sec 11), maze8 rollout 2 -> 5.
 Scripts: sources/rl_maze10.py (solved recipe), sources/rl_maze8.py (absolute
 actions, 5/16), sources/rl_maze9.py (combo coverage, absolute).
+
+## 14. Huge loopy mazes (up to 1000x1000) SOLVED (2026-12-13)
+
+Requirement added: mazes up to 1000x1000 that are NOT perfect. Wall following
+fails there (loops around wall islands can orbit forever; the tree guarantee
+is void), so the policy class changed to depth-first search with robot
+sensors, all relative and 1 token per value (semicolon format):
+
+- Neighbour cells (right/ahead/left/behind): # wall, . free unvisited,
+  o free visited, * DFS-tree parent (trail back), G goal.
+- Goal bearing: signs of the forward/right components to the goal
+  (e.g. "ahead and right"), computed from odometry.
+- Relative actions as in sec 13. Rule tiers: G first; else unvisited
+  goal-aligned neighbours in fixed order right>forward>left>back; else any
+  unvisited; else parent *. This is textbook DFS on the grid graph:
+  guaranteed to reach the goal in ANY connected maze, perfect or loopy.
+  Visited+parent sensors make wrong branch choices non-fatal (the walk still
+  explores systematically); only wall bumps are fatal, and none occurred.
+
+Training (rl_maze11.py, SFT only): synthetic local contexts uniform over the
+factorized state space (parent/goal placement, wall/free/visited weights,
+all bearing sign combos, special-case oversampling) mixed with fresh loopy
+trajectories (random-wall grids and cell mazes with 0-25% loop walls,
+oracle walks with 12% random branch perturbations). lr 6e-4, checkpoint at
+epoch 30 used. Held-out synthetic contexts: 1024/1024 correct, 0 wall
+choices, 0 visited-choice errors.
+
+Results (one-forward-pass decisions, ~7.5 ms/step):
+- Moderate mixed suite (random-wall 31/51, cell mazes 20/40 with loops,
+  16 instances): 15/16 reached; the remaining instance was proven
+  disconnected by BFS (generator forced the goal cell free without
+  connecting it), so all solvable instances were reached.
+- Random-wall 1000x1000 grid, wall p=0.22 (seed 123): reached 3122 steps.
+- Random-wall 1000x1000 grid, wall p=0.30 (seed 123): reached 7760 steps.
+- Cell maze 1000x1000 cells (2001x2001 grid), 10% loop walls (seed 99):
+  reached 25660 steps, 177 s, 0 bumps.
+- Cell maze 500x500 cells (1001x1001 grid), 10% loop walls (seed 99):
+  reached 80084 steps, 0 bumps, 43k cells visited.
+Step counts on all three huge instances exactly match the oracle DFS
+simulation (model never deviated from the rule there).
+
+Honest limits: visited marks, parent trail marker and goal bearing are
+environment sensors (odometry + breadcrumbs + compass); the learned policy
+executes the search rule on them — with an 8192-token context no pixel map
+of a 1000x1000 maze is possible, so some external state is unavoidable.
+Worst-case step count is O(edges) (~2M steps at 1000x1000 = hours); measured
+random instances needed 3k-80k steps. No GRPO stage was needed (SFT reached
+the ceiling). Scripts: sources/rl_maze11.py, sources/eval_huge.py,
+sources/oracle_huge.py.
 (current smooth-fitness version; earlier variants in /tmp/bottest git-less history).
 
 ### Setup
