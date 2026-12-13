@@ -326,6 +326,48 @@ grpo_config.py defaults; fetched from GitHub main).
   AdamW, grad clip 1.0. Reference logprobs computed per iteration by swapping a
   frozen snapshot of the trainable tensors in/out (dict-based model, no second copy).
 
+### Evolutionary fine-tuning (ES) attempt
+
+SOTA reference found first: **Evolution Strategies at Scale** (Qiu et al., ICML 2026,
+arXiv:2509.24372; code github.com/VsonicV/es-at-scale): vanilla ES — eps~N(0,I),
+R(theta+sigma*eps), z-score rewards, theta += alpha*(1/N)*sum Rhat*eps; fixed
+hypers N=30, sigma=0.001, alpha=5e-4; deliberately NO Adam/rank-shaping/mirroring/
+weight-decay. ES matched/beat GRPO on Countdown/math/conciseness across model sizes
+but with hundreds of iterations and ~30 parallel workers each rolling out sampled
+completions over large prompt batches. Follow-ups: DART-ES (arXiv:2610.06993,
+difficulty-aware reweighting), ES-vs-GRPO geometry comparison (arXiv:2604.01499,
+ES updates are much larger and differently directed), "dimension is free, horizon
+is not" (arXiv:2611.29795), Reward-Aware Population Scaling (OpenReview QCApKBAFo7:
+small-population failure in binary-reward ES).
+
+Attempted on needle3-cuda, same prompts/eval as GRPO (base 3/16). Three variants,
+all flat on held-out greedy exact (3/16):
+
+1. Greedy-reward fitness, absolute sigma=0.001 then 0.01 (Qiu values): **zero
+   signal** — all population fitnesses identical, update = 0. Root cause found by
+   probe: this port's dequantized weights are huge (w_qkv std 0.63, head std 24.9),
+   so absolute sigma 0.01 is a 0.04-1.6% nudge that flips no argmax. Qiu sigma is
+   ~5% of conventional LLM weight std (~0.02).
+2. Per-tensor relative perturbations (sigma = 5% of tensor std) + sampled-rollout
+   fitness (temp 1.0, Qiu-style; common seeds across population): fitness variance
+   existed (std 0.013-0.047) but was **sampling-noise-dominated**; antithetic pairs
+   + alpha_rel 0.12 (2.8%/gen updates) still 3/16 at gen 2-6. ES gradient SNR with
+   N=32 in 42M dims at ~70 s/generation (sequential eager generation) is far below
+   Qiu's regime (30 parallel workers, hundreds of problems/iteration, 100s of iters).
+3. Smooth deterministic surrogate fitness (teacher-forced gold-completion logprob,
+   forward-only 0.5 s/eval, N=48 antithetic, sigma_rel 3%, alpha_rel 3%): ES learns
+   the surrogate steadily (mean logprob -1.959 -> -1.734 over 25 gens, +0.009/gen,
+   zero sampling noise) but held-out greedy exact stayed 3/16 at every eval —
+   zeroth-order SFT-rate progress does not flip held-out argmaxes in this budget,
+   vs GRPO reaching 9/16 in 40 iterations (~7 s each).
+
+Conclusion: ES is not a free lunch at single-GPU sequential-eval scale. It needs
+either (a) Qiu-scale parallelism (population evaluated concurrently, many problems
+per fitness, hundreds of generations), or (b) a smooth fitness (logprob/reward-model)
+with ~100x more generations. The weight-scale discovery (head std ~25 in this port)
+also matters for any future perturbation/quantization work. Script: sources/evo_es.py
+(current smooth-fitness version; earlier variants in /tmp/bottest git-less history).
+
 ### Setup
 
 - Prompts: programmatic hard cases (distractor entities, negation, enum plurals,
