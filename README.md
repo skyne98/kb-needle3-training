@@ -298,3 +298,70 @@ worked), checkpointing, a proper multi-epoch training run with held-out eval.
 - Local: /tmp/bottest/ (needle_test2/needle_battery, bench1/bench2, matmul_bench,
   train_cuda_smoke/opt, gen_big datasets), /tmp/needle3-cuda (patched clone),
   /tmp/cudavenv, /tmp/gpts3venv, search JSON in /tmp/par4/
+
+---
+
+## 11. RL: GRPO on the PyTorch port (2026-12-13, later same day)
+
+Official Cactus path has **no RL at all** (no GRPO/DPO/PPO/reward code in the
+cactus-compute package; platform fine-tune is SFT). No Needle-specific RL exists
+online either. So GRPO was implemented on needle3-cuda following TRL's
+implementation exactly (trl/trainer/grpo_trainer.py compute_loss +
+grpo_config.py defaults; fetched from GitHub main).
+
+### GRPO math used (TRL loss_type="grpo")
+
+- Advantages, group-scaled (TRL scale_rewards="group"):
+  A_i = (r_i - mean_g) / (std_g + 1e-4), groups of G=16 sampled completions/prompt.
+- Importance ratio per token: coef_1 = exp(lp - lp_old), **not detached**
+  (gradient flows through coef_1; clipping via coef_2 = clamp(coef_1, 1-0.2, 1+0.2)).
+- Per-token loss: -min(coef_1*A, coef_2*A) + beta * KL_k3, with Schulman k3 estimator
+  KL = exp(ref_lp - lp) - (ref_lp - lp) - 1.
+- Aggregation (loss_type="grpo"): per-sequence token-mean, then batch mean.
+  (Note: current TRL *default* loss_type is "dapo", token-mean over the global
+  batch; "grpo" is the classic DeepSeekMath form. Either is defensible; we used grpo.)
+- Hyperparameters: temperature 1.0 (TRL default; also makes rollout old-logprobs
+  exact), epsilon 0.2, beta 0.001 (DeepSeek-R1 value cited in TRL docs; TRL code
+  default is 0.0), mu (num_iterations) = 2 (TRL default 1; 2 makes clipping engage),
+  AdamW, grad clip 1.0. Reference logprobs computed per iteration by swapping a
+  frozen snapshot of the trainable tensors in/out (dict-based model, no second copy).
+
+### Setup
+
+- Prompts: programmatic hard cases (distractor entities, negation, enum plurals,
+  dual calls, coordinate teleport) over 4 tools; 32 train / 16 held-out eval with
+  disjoint item vocabularies. Base model greedy exact on held-out: 3/16.
+- Rollouts: G=16 samples/prompt at temp 1.0 via cache step(), forced prefix
+  think/tool_call tokens as context (completion = sampled tokens only).
+- Reward (verifiable): exact JSON match = 1.0; else 0.15 parse bonus + partial
+  credit for matched calls (0.5/n) and same-name arg overlap (0.3/n), capped 0.9.
+  Shaping mattered: exact-only reward is ~0 for distractor cases (pass@8 = 0).
+- Trainable: all layers w_qkv/w_gate/out_proj + tied head (same set as §8).
+- Script: sources/rl_grpo.py (args: lr, iters). ~7 s/iter (128 rollouts + 2 epochs),
+  plus ~2 min compile once.
+
+### Results
+
+| Run | LR | Held-out greedy exact (n=16) | Notes |
+|---|---|---|---|
+| base | — | 3/16 | |
+| GRPO 25 iters | 5e-6 | 3/16 (flat) | KL ~0.0000: policy barely moves |
+| GRPO 40 iters | 5e-5 | 3/16 (flat to iter25) | KL ~0.0003-5: still too weak |
+| GRPO 40 iters, fixed prompt blocks | 2e-4 | **9/16** | see progression below |
+
+Progression (run 3): base 3/16, it5 3/16, it10 6/16, it15 7/16, it20 7/16,
+it25-35 7/16, it40 **9/16**. Train-block reward climbed within each fixed block
+(e.g. block 1: 0.31 to 0.45, sampled-exact 9% to 22%); KL grew to ~0.02-0.09
+nats/token (clip fraction stayed ~0.001-0.005: with mu=2 and these LRs the ratio
+rarely leaves [0.8, 1.2] — clipping is implemented but was mostly inactive).
+Lesson: at this scale LR 5e-6/5e-5 through Adam moves 121M weights negligibly in
+tens of steps; 2e-4 was needed. Random-prompt-per-iter batches also washed out the
+signal — fixed prompt blocks (same 8 prompts x 10 iters) made reward comparable
+across iterations and concentrated the updates.
+
+Caveats: single run, eval n=16 (9/16 vs 3/16 is suggestive, not tight);
+forced tool_call prefix (format partly given); shaped reward (not pure exact);
+trained weights saved to /tmp/bottest/rl_trained.pt (ephemeral) but **export to
+.cact still unbuilt** (§8), so RL'd weights cannot ship yet. SFT on gold answers
+for the same prompts would likely learn faster — GRPO here is the honest-RL
+demonstration (reward-only signal, no gold completions in the loss).
