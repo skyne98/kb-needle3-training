@@ -366,6 +366,41 @@ either (a) Qiu-scale parallelism (population evaluated concurrently, many proble
 per fitness, hundreds of generations), or (b) a smooth fitness (logprob/reward-model)
 with ~100x more generations. The weight-scale discovery (head std ~25 in this port)
 also matters for any future perturbation/quantization work. Script: sources/evo_es.py
+
+---
+
+## 12. Can GRPO train maze navigation on Needle3? (tested 2026-12-13)
+
+Same validated TRL-GRPO loop as section 11, maze task with simulator reward
+(ASCII grid in prompt, path/next-move out via move tool). Three formulations:
+
+1. **Full path, pure GRPO cold start (7x7): fails at exploration.** Base model
+   copies maze characters into the path field ("####..."), reward ~0.003,
+   advantages = pure noise. GRPO cannot bootstrap format + task simultaneously.
+2. **Full path, SFT warmup then GRPO (5x5, fresh mazes every epoch/iter):**
+   SFT fits train mazes (loss 0.59/tok) but held-out greedy reached 0/16
+   (memorization is not algorithm; free-running divergence). GRPO sampled-reached
+   crawled 0% -> 2-3% over 18 iters, greedy held-out stayed 0/16.
+3. **Next-move decomposition (7x7, SFT then GRPO, fresh positions incl.
+   off-path recovery):** SFT step-accuracy 5/16 held-out (~chance 4/16; the
+   printed loss/token ~0.09 was misleading — 13 of 14 completion tokens are
+   JSON boilerplate, only the move letter carries information). GRPO sampled
+   accuracy 27% -> 34% over 13 iters, greedy step-acc fell to 2/16,
+   batched greedy rollout navigation 0/16 throughout.
+
+Verdict: GRPO mechanics are fine (identical code: 3/16 -> 9/16 on tool calls,
+KL/clip/reward all behave), but maze *solving* needs internal search (BFS) in a
+single forward pass with no chain-of-thought, from a 121M tool-call specialist.
+Data scale here (thousands of mazes) is orders of magnitude below what learning
+the algorithm from scratch takes. What would plausibly work: (a) CoT scratchpad
+(step-by-step coordinates, revisits allowed — the standard trick that makes
+mazes learnable for transformers), (b) multi-turn sequential GRPO (environment
+steps the model, episode-level reward — proper RL framing, local policy +
+recovery learning), (c) curriculum 3x3 -> 9x9 with 100x fresh generated data
+(the generator is free/infinite), (d) a larger model. Maze remains an ideal
+GRPO *benchmark* in principle: infinite verifiable tasks, dense shaped reward,
+no reward model needed. Scripts: sources/rl_maze2.py (full-path SFT+GRPO),
+sources/rl_maze4.py (next-move).
 (current smooth-fitness version; earlier variants in /tmp/bottest git-less history).
 
 ### Setup
