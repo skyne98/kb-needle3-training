@@ -1,0 +1,110 @@
+# ----- Stage B4: ReST-style self-distillation (reward-filtered, no gold actions) -----
+print(f"[stageB4] ReST rounds={ITERS} lr={LR}", flush=True)
+opt = torch.optim.AdamW(PARAMS, lr=LR)
+master4 = random.Random(555000)
+LADDER = [
+    (5, False, False, 0),
+    (7, False, False, 0),
+    (9, False, False, 0),
+    (11, False, False, 0),
+    (13, False, False, 0),
+    (13, True, False, 0),
+    (13, False, True, 0),
+    (13, True, True, 2),
+    (15, True, True, 4),
+    (21, True, True, 4),
+]
+def gen_batch(n, with_key, with_portal, n_haz, nep, cap):
+    envs = []
+    while len(envs) < nep:
+        e = make_env(random.Random(master4.randrange(2**31)), n, with_key, with_portal, n_haz)
+        if e is not None: envs.append(e)
+    traj = [[] for _ in range(nep)]
+    for step in range(cap):
+        act = [i for i in range(nep) if not envs[i].done]
+        if not act: break
+        probs = word_probs([envs[i].ctx() for i in act])
+        for j, i in enumerate(act):
+            e = envs[i]
+            wi = int(torch.multinomial(probs[j], 1).item())
+            d0 = e.dist_to_goal()
+            ctx_pre = e.ctx()
+            ev = e.step_word(RELS[wi])
+            d1 = 0 if e.done else e.dist_to_goal()
+            traj[i].append((ctx_pre, wi, reward_of(d0, d1, ev, e.done)))
+    R = [sum(r for _, _, r in t) for t in traj]
+    done = [envs[i].done for i in range(nep)]
+    return traj, R, done
+def greedy_eval(n, with_key, with_portal, n_haz, seed0, cnt=16):
+    envs = []; s = seed0
+    while len(envs) < cnt:
+        e = make_env(random.Random(s), n, with_key, with_portal, n_haz); s += 977
+        if e is not None: envs.append(e)
+    cap = max(150, 30 * n)
+    for step in range(cap):
+        act = [e for e in envs if not e.done]
+        if not act: break
+        probs = word_probs([e.ctx() for e in act])
+        for j, e in enumerate(act):
+            e.step_word(RELS[int(torch.argmax(probs[j]))])
+    return (sum(1 for e in envs if e.done), sum(e.keys_got for e in envs),
+            sum(e.portal_uses for e in envs), sum(e.falls for e in envs))
+def sft_on(samples, epochs=2, bs=32):
+    ctxs = [c for c, _ in samples]; wis = [w for _, w in samples]
+    errs = []
+    for ep in range(epochs):
+        order = list(range(len(samples))); master4.shuffle(order)
+        tot = 0.0
+        for b0 in range(0, len(samples), bs):
+            idx = order[b0:b0+bs]
+            ids, lens = batch_ids([ctxs[i] for i in idx])
+            nreal = ids.shape[0]
+            if nreal < 32:
+                pad = ids[0:1].repeat(32 - nreal, 1)
+                ids = torch.cat([ids, pad], dim=0)
+                lens = lens + [lens[0]] * (32 - nreal)
+            logits, _ = compiled(ids.cuda())
+            pos = torch.tensor([l - 1 for l in lens], dtype=torch.long).cuda()
+            rows = torch.arange(32, device="cuda")
+            sel = logits[rows, pos].float()
+            tgt = CAND_IDS_T[torch.tensor([wis[i] for i in idx] + [wis[idx[0]]] * (32 - nreal), dtype=torch.long).cuda()]
+            ce = torch.nn.functional.cross_entropy(sel, tgt, reduction="none")[:nreal]
+            loss = ce.mean()
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(PARAMS, 1.0)
+            if not math.isfinite(float(gn)):
+                errs.append("nan-grad"); opt.zero_grad(set_to_none=True); continue
+            opt.step(); opt.zero_grad(set_to_none=True)
+            tot += float(loss.detach())
+        errs.append(tot)
+    return errs
+stage_idx = 0
+NEP = 96
+for rnd in range(1, ITERS + 1):
+    t0 = time.time()
+    n, wk, wp, nh = LADDER[min(stage_idx, len(LADDER) - 1)]
+    cap = max(150, 30 * n)
+    traj, R, done = gen_batch(n, wk, wp, nh, NEP, cap)
+    ndone = sum(done)
+    kept_idx = [i for i in range(NEP) if done[i]]
+    if len(kept_idx) < 16:
+        rest = sorted([i for i in range(NEP) if not done[i]], key=lambda i: -R[i])
+        kept_idx += rest[:16 - len(kept_idx)]
+    samples = [(c, w) for i in kept_idx for (c, w, r) in traj[i]]
+    pre_snap = snapshot()
+    losses = sft_on(samples, epochs=2) if len(samples) >= 8 else []
+    if any(isinstance(x, str) for x in losses):
+        swap_in(pre_snap); opt = torch.optim.AdamW(PARAMS, lr=LR)
+        print(f"[stageB4] rnd {rnd} NAN round rolled back", flush=True)
+    succ, keys, ports, falls = greedy_eval(n, wk, wp, nh, 710000 + rnd * 131)
+    print(f"[rest] rnd {rnd} stage={stage_idx} n={n} key={int(wk)} portal={int(wp)} haz={nh} gen_done={ndone}/{NEP} kept_eps={len(kept_idx)} samples={len(samples)} losses={[round(x,3) if isinstance(x,float) else x for x in losses]} greedy={succ}/16 keys={keys} portals={ports} falls={falls} {time.time()-t0:.0f}s", flush=True)
+    save_state("/tmp/bottest/rl_game4_last.pt")
+    if succ >= 11 and stage_idx < len(LADDER) - 1:
+        stage_idx += 1
+        save_state(f"/tmp/bottest/rl_game4_stage{stage_idx}.pt")
+        print(f"[rest] ADVANCED to stage {stage_idx}: {LADDER[stage_idx]}", flush=True)
+    if rnd % 10 == 0:
+        run_eval(f"rnd{rnd}")
+save_state("/tmp/bottest/rl_game4_trained.pt")
+run_eval("final")
+print("[done] stageB4 complete", flush=True)

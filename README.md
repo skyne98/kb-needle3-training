@@ -606,3 +606,94 @@ state batch on tiny mazes only. This is a negative result at this
 budget, not a proof that reward-only emergence is impossible. Scripts:
 sources/rl_game1.py, sources/rl_game2.py, sources/rl_game3.py,
 sources/diag_game2.py.
+
+## 16. Reward-only learning that works: counterfactual reward distillation (game9)
+
+Motivation: section 15 was a clean negative result for reward-only GRPO.
+The follow-up instruction was to keep exploring until something works.
+This section records four more failed variants and the fifth one that
+works. Environment, prompt (legend + goal-bearing signs), relative
+actions, mechanics (key+door, paired portals, hazards, visited marks)
+and held-out suites are unchanged from section 15. One reward fix,
+introduced in game5 and kept everywhere after: bump penalty -0.05 to
+-0.4 and step penalty to -0.02. The original bump value was a perverse
+incentive: bumping (-0.05) beat backtracking (-0.02-0.3 progress loss).
+
+Failed variants, in order:
+
+- game4, ReST self-distillation: sample 96 episodes, keep top-48 by
+  return, SFT on own actions. Successful random-walk trajectories give
+  contradictory labels per context (SFT loss ~1.03/char, near uniform).
+  A context-majority filter fits (CE ~0.11) but collapses: greedy stays
+  0/16 and sampled success falls 77/96 to 5/96 in one round. Majority
+  of random successes is a degenerate looping policy.
+- game5, counterfactual bandit GRPO with the corrected reward: sampled
+  return rises for 3 iters then decays, greedy 0/16. Full diagnosis
+  (diag_game5/5b/5c/6): no bug exists. On the trial ctx (right/forward
+  free, left/back walls) stageA already puts 0.596 on back; training
+  amplifies it to 0.986 although true counterfactual rewards there are
+  right +0.28, forward +0.28, left/back -0.42. Eager and compiled
+  forward agree; a single-step gradient test on that ctx moves probs
+  correctly; and the exact stage-B loop improves mean expected reward
+  on 96 validation states (-0.098 to -0.078) while that ctx anti-learns
+  (0.596 to 0.970 on back). Conclusion: per-context interference plus
+  instability at lr 3e-4 and sampled-advantage noise. Updates are
+  correct on average and useless per-context.
+- game7, exact-enumeration advantages (all 4 actions scored per state):
+  gradients too coherent; KL runs away 0.0006 to 2.51 by iter 10,
+  greedy 0/16.
+- game8, RAFT best-of-K: shortest successful rollout per maze, drop
+  context-conflicting samples. Only 33/447 samples are context-
+  consistent. Shortest-path labels genuinely conflict per context:
+  sensors plus bearing do not determine the BFS-optimal action
+  (Markov ambiguity), so imitation targets are inconsistent by
+  construction.
+
+What works: game9, counterfactual reward distillation. Each round:
+collect a pool of states (sampled-policy, greedy and random rollouts,
+deduped per env by position+heading+has_key, cap 800); for every state
+compute the exact reward of all 4 actions by cloning the env and
+stepping each action through the true reward function (clip to
+[-1,1]); soft target q proportional to exp(r/TEMP), TEMP 0.3 then 0.15;
+fit by cross-entropy on the 4 candidate logits (ordinary supervised
+distillation, AdamW lr 3e-4, grad clip 1.0, NaN snapshot rollback).
+No gold actions, no BFS-path labels anywhere; BFS distance appears
+only inside the reward shaping, exactly as in every GRPO variant.
+The difference-maker is consumption of the reward: dense per-state
+supervised regression to counterfactual rewards instead of
+high-variance policy gradients through sampled actions.
+
+Ladder results (greedy gate 11/16 at current size to advance):
+plain 5x5 first nonzero greedy competence in the whole reward-only
+line (8/16 round 1), 7x7 at round 4, 9x9 at round 7; then TEMP 0.15
+resume: 11x11 round 3 (15/16), 13x13 plain round 7 (12/16). Key-door
+stage plateaued at 2/16 for 5 rounds (keys grabbed, goals unfinished),
+so the ladder was jumped manually to the combined key+portal+hazards
+stage. Held-out suite totals (48 eps: plain/key/portal/hazard 21x21,
+mixed 25x25, plain13) climbed 6/48 to 12/48 to 16/48, peaking at
+36/48: plain 6/8, key 4/8, portal 8/8, hazard 7/8 with 0 falls,
+mixed 4/8, plain13 7/8. Continuing single-config training past the
+peak degraded suites to 20/48 (forgetting: key 4/8 to 0/8, mixed 4/8
+to 0/8) — the peak checkpoint was overwritten, an honest operational
+loss. One recovery attempt (game9d, rotating two configs per round
+from the degraded weights) collapsed suites 20/48 to 8/48 in 3 rounds
+at 21x21/25x25 sizes; stopped and restored the preserved weights.
+
+Final verification on the preserved weights (diag_game9, 32 fresh
+seeds per suite, greedy): plain5 30/32, plain9 27/32, plain13 26/32,
+plain21 14/32, key13 3/32, portal13 23/32, hazard13 25/32 with 0 falls,
+mixed25 3/32; greedy total 151/256. Sampled decoding: plain13 30/32,
+plain21 30/32 (sampling escapes greedy loops that trap the argmax
+policy at 21x21). Baselines: random ~3/48 suites; every GRPO variant
+(section 15 plus game5/game7 here) 0/16 greedy everywhere. Weaknesses,
+stated plainly: key-door sequencing is the least reliable mechanic
+(3/32 key13, 3/32 mixed25 in this diag, though 4/8 on both suites at
+the overwritten peak), and greedy looping at 21x21. Scripts:
+sources/rl_game5.py, sources/rl_game7.py, sources/rl_game8.py,
+sources/rl_game9.py, sources/rl_game9b.py, sources/rl_game9d.py,
+sources/diag_game5.py, sources/diag_game5b.py, sources/diag_game5c.py,
+sources/diag_game6.py, sources/diag_game9.py, sources/patch_game5.py,
+sources/patch_game7.py, sources/game4_stageB.txt, sources/game8_stageB.txt,
+sources/game9_stageB.txt, sources/game9d_stageB.txt. Weights:
+rl_game9_last.pt (= rl_game9_rnd20.pt, md5 4126d6a4b6937a8b0c845396b2757eca),
+stage checkpoints rl_game9_stage1..5.pt in /tmp/bottest.

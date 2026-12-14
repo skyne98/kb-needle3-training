@@ -1,0 +1,115 @@
+# ----- Stage B8: best-of-K rejection FT (RAFT), reward-selected own trajectories -----
+print(f"[stageB8] RaFT rounds={ITERS} lr={LR}", flush=True)
+opt = torch.optim.AdamW(PARAMS, lr=LR)
+master8 = random.Random(999000)
+from collections import Counter, defaultdict
+LADDER = [
+    (5, False, False, 0),
+    (7, False, False, 0),
+    (9, False, False, 0),
+    (11, False, False, 0),
+    (13, False, False, 0),
+    (13, True, False, 0),
+    (13, False, True, 0),
+    (13, True, True, 2),
+    (15, True, True, 4),
+    (21, True, True, 4),
+]
+def ckey(c):
+    return c if isinstance(c, tuple) else tuple(c)
+def gen_bestofk(n, wk, wp, nh, M, K, cap):
+    mazes = []
+    while len(mazes) < M:
+        e = make_env(random.Random(master8.randrange(2**31)), n, wk, wp, nh)
+        if e is not None: mazes.append(e)
+    envs = []; 
+    for base in mazes:
+        for k in range(K):
+            envs.append(base.clone())
+    traj = [[] for _ in range(M * K)]
+    R = [0.0] * (M * K)
+    for step in range(cap):
+        act = [i for i in range(M * K) if not envs[i].done]
+        if not act: break
+        probs = word_probs([envs[i].ctx() for i in act])
+        for j, i in enumerate(act):
+            e = envs[i]
+            wi = int(torch.multinomial(probs[j], 1).item())
+            d0 = e.dist_to_goal()
+            cpre = e.ctx()
+            ev = e.step_word(RELS[wi])
+            d1 = 0 if e.done else e.dist_to_goal()
+            r = reward_of(d0, d1, ev, e.done)
+            traj[i].append((cpre, wi)); R[i] += r
+    best = []
+    for mi in range(M):
+        cands = [mi * K + k for k in range(K) if envs[mi * K + k].done]
+        if not cands: continue
+        bi = min(cands, key=lambda i: (len(traj[i]), -R[i]))
+        best.append((mi, bi, traj[bi], R[bi]))
+    return best
+def sft_on(samples, epochs=4, bs=32):
+    ctxs = [c for c, _ in samples]; wis = [w for _, w in samples]
+    errs = []
+    for ep in range(epochs):
+        order = list(range(len(samples))); master8.shuffle(order)
+        tot = 0.0
+        for b0 in range(0, len(samples), bs):
+            idx = order[b0:b0+bs]
+            ids, lens = batch_ids([ctxs[i] for i in idx])
+            nreal = ids.shape[0]
+            if nreal < 32:
+                ids = torch.cat([ids, ids[0:1].repeat(32 - nreal, 1)], dim=0)
+                lens = lens + [lens[0]] * (32 - nreal)
+            logits, _ = compiled(ids.cuda())
+            pos = torch.tensor([l - 1 for l in lens], dtype=torch.long).cuda()
+            rows = torch.arange(32, device="cuda")
+            sel = logits[rows, pos].float()
+            tgt = CAND_IDS_T[torch.tensor([wis[i] for i in idx] + [wis[idx[0]]] * (32 - nreal), dtype=torch.long).cuda()]
+            ce = torch.nn.functional.cross_entropy(sel, tgt, reduction="none")[:nreal]
+            loss = ce.mean()
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(PARAMS, 1.0)
+            if not math.isfinite(float(gn)):
+                errs.append("nan-grad"); opt.zero_grad(set_to_none=True); continue
+            opt.step(); opt.zero_grad(set_to_none=True)
+            tot += float(loss.detach())
+        errs.append(round(tot, 2))
+    return errs
+stage_idx = 0
+M_ROLLOUT = 24; K_ROLLOUT = 16
+for rnd in range(1, ITERS + 1):
+    t0 = time.time()
+    n, wk, wp, nh = LADDER[min(stage_idx, len(LADDER) - 1)]
+    cap = max(120, 24 * n)
+    best = gen_bestofk(n, wk, wp, nh, M_ROLLOUT, K_ROLLOUT, cap)
+    samples_all = [(c, w) for (_, _, tr, _) in best for (c, w) in tr]
+    byctx = defaultdict(Counter)
+    for c, w in samples_all: byctx[ckey(c)][w] += 1
+    samples = [(c, w) for (c, w) in samples_all if len(byctx[ckey(c)]) == 1]
+    mode = "consistent"
+    if len(samples) < 16:
+        keepmap = {}
+        for c, cnt in byctx.items():
+            top = max(cnt.values()); winners = [w for w, v in cnt.items() if v == top]
+            if len(winners) == 1: keepmap[c] = winners[0]
+        samples = [(c, w) for (c, w) in samples_all if keepmap.get(ckey(c)) == w]
+        mode = "majority"
+    if len(samples) < 8: samples = samples_all; mode = "all"
+    pre_snap = snapshot()
+    losses = sft_on(samples, epochs=4) if len(samples) >= 8 else []
+    if any(isinstance(x, str) for x in losses):
+        swap_in(pre_snap)
+        print(f"[raft] rnd {rnd} NAN rolled back", flush=True)
+    succ, keys, ports, falls = greedy_eval(n, wk, wp, nh, 710000 + rnd * 131)
+    print(f"[raft] rnd {rnd} stage={stage_idx} n={n} key={int(wk)} portal={int(wp)} haz={nh} mazes_with_success={len(best)}/{M_ROLLOUT} samples={len(samples)}/{len(samples_all)} mode={mode} losses={losses} greedy={succ}/16 keys={keys} portals={ports} falls={falls} {time.time()-t0:.0f}s", flush=True)
+    save_state("/tmp/bottest/rl_game8_last.pt")
+    if succ >= 11 and stage_idx < len(LADDER) - 1:
+        stage_idx += 1
+        save_state(f"/tmp/bottest/rl_game8_stage{stage_idx}.pt")
+        print(f"[raft] ADVANCED to stage {stage_idx}: {LADDER[stage_idx]}", flush=True)
+    if rnd % 10 == 0:
+        run_eval(f"rnd{rnd}")
+save_state("/tmp/bottest/rl_game8_trained.pt")
+run_eval("final")
+print("[done] stageB8 complete", flush=True)
