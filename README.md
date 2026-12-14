@@ -697,3 +697,66 @@ sources/patch_game7.py, sources/game4_stageB.txt, sources/game8_stageB.txt,
 sources/game9_stageB.txt, sources/game9d_stageB.txt. Weights:
 rl_game9_last.pt (= rl_game9_rnd20.pt, md5 4126d6a4b6937a8b0c845396b2757eca),
 stage checkpoints rl_game9_stage1..5.pt in /tmp/bottest.
+
+## 17. Generality test: a novel switch-gate mechanic taught by reward only (game10)
+
+Question posed after section 16: do we now have an algorithm to teach
+complex behaviours without gold data? Test: invent a mechanic that
+appears nowhere in prior training and teach it by the same recipe,
+starting from weights that have only ever trained plain navigation.
+
+New mechanic: switch and gate. A gate cell T blocks the only route to
+the goal; a switch cell S elsewhere (reachable without the gate) opens
+all gates permanently when stepped on. Sensors T (closed gate) and S
+(unpressed switch); prompt gains a Switch yes/no line; reward +0.6 for
+pressing, -0.4 for bumping a closed gate; the shaping distance graph
+state becomes (position, has_key, switch_on). Env generation guarantees
+solvability (200/200 sampled envs verified: gate blocks goal, switch
+reachable, press then pass works, clones independent).
+
+Protocol: start from rl_game9_stage5.pt (plain-only graduate; key,
+portal, hazard and switch all novel to it), reward distillation only
+(TEMP 0.15), ladder plain13 then switch13 then combinations, suites
+extended to 64 eps with switch and switchmix suites, and best-checkpoint
+saving by suite total (the section-16 peak-loss lesson).
+
+Results. Plain13 refresh under the new prompt: 11/16 in round 1.
+Switch stage round 1 (13x13): greedy 6/16 goals, 7 switch presses —
+the detour-to-switch behaviour appears immediately from reward alone.
+Suites 15/64 to 22/64 by round 3 (best checkpoint preserved). Then the
+stability ceiling, three times: continued switch-only rounds degraded
+suites 22 to 10 (interference); a jump to combined 15x15 full-mechanic
+rounds collapsed suites to 0/64 within 3 rounds; a gentler restart
+(13x13 switch+key, lr 2e-4, 3 epochs) held 22/64 at round 3 — including
+the first switch-suite successes (switch 1/8, switchmix 2/8: full
+switch+key+portal+hazard sequences completed at 25x25) — then collapsed
+to 0/64 by round 6. Sustained training on hard configs destroys the
+competence it creates; best-checkpoint protection is not optional.
+
+Final diag on the preserved best weights (md5
+f56a3fc16fbc41bc3ffa7c28207229e9, 32 fresh seeds, greedy unless noted):
+plain13 regression 21/32 (prompt shift cost is small); switch13 novel
+mechanic 5/32 goals with 9 presses greedy, but 23/32 goals with 27
+presses sampled (sampling escapes greedy loops, as in section 16);
+switch21 5/32 goals, 11 presses (size transfer at low level);
+switch+key13 combined novel 0/32 goals with keys=2 and switches=10
+(both detours engaged in some episodes, full two-detour sequence not
+yet completed).
+
+Synthesis: yes, with scope conditions. Counterfactual reward
+distillation (exact per-action env rewards as soft supervised targets,
+no gold actions) teaches a novel sequenced behaviour — detour to a
+switch, then through the opened gate — that the starting weights had
+never seen, reaching 23/32 sampled completions at 13x13. Requirements:
+a clonable simulator or reward scorer for counterfactual actions; a
+small enumerable action set per decision; a shaped reward (potential
+plus events); format-only grounding; an easy-to-hard curriculum; and
+best-checkpoint protection, because past-competence training collapses
+suites to zero. Limits: two-detour composition (switch+key) not yet
+completed greedily; greedy decoding loops at larger sizes; instability
+under sustained hard-config training. This is a recipe for behaviours
+with a simulator/verifier and discrete decisions, not a universal
+without-gold-data learner. Scripts: sources/patch_game10.py,
+sources/rl_game10.py, sources/test_switch.py, sources/diag_game10.py.
+Weights: rl_game10_best.pt (md5 above), rl_game10_rnd3best.pt (same
+weights) in /tmp/bottest.
